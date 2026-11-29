@@ -12,7 +12,24 @@
 ;; ============================================================
 ;; KEYBINDINGS
 ;; ============================================================
-(global-set-key (kbd "C-S-i") 'gptel)
+;; Buffer of the project file associated with the chat.
+(defvar my-ai-source-buffer nil
+  "Buffer du fichier de projet associé au chat IA.")
+
+(defun my-ai-open-chat ()
+  "Open the gptel chat and save the current project file."
+  (interactive)
+  (unless (bound-and-true-p gptel-mode)
+    (setq my-ai-source-buffer
+          (let ((file (buffer-file-name)))
+            (and file
+                 my-project-path
+                 (file-in-directory-p
+                  file (file-name-as-directory my-project-path))
+                 (current-buffer)))))
+  (call-interactively #'gptel))
+
+(global-set-key (kbd "C-S-i") #'my-ai-open-chat)
 (global-set-key (kbd "C-c RET") 'gptel-send)
 (global-set-key (kbd "C-c m") 'gptel-switch-model)
 (global-set-key (kbd "C-c f") 'gptel-add-file)
@@ -208,30 +225,84 @@
                         (my-ai-context--file-score right words))))))
           (kill-buffer output))))))))
 
+(defun my-ai-context--source-buffer (root)
+  "Returns the source buffer if it is a secure file in ROOT."
+  (when (buffer-live-p my-ai-source-buffer)
+    (with-current-buffer my-ai-source-buffer
+      (let ((file (buffer-file-name)))
+        (when (and file
+                   (not (file-remote-p file))
+                   (file-in-directory-p
+                    file (file-name-as-directory root))
+                   (not (string-match-p
+                         "\\(?:\\`\\|/\\)\\.env[^/]*\\'" file))
+                   (not (string-match-p
+                         "\\.\\(?:pem\\|key\\)\\'" file)))
+          my-ai-source-buffer)))))
+
+(defun my-ai-context--buffer-excerpt (buffer)
+  "Returns up to the configured limit of text surrounding the cursor."
+  (with-current-buffer buffer
+    (let* ((limit my-ai-context-max-file-chars)
+           (candidate-start
+            (max (point-min) (- (point) (/ limit 2))))
+           (start
+            (min candidate-start
+                 (max (point-min) (- (point-max) limit))))
+           (end (min (point-max) (+ start limit))))
+      (concat
+       (buffer-substring-no-properties start end)
+       (if (< end (point-max))
+           "\n[Excerpt truncated to limit the context.]"
+         "")))))
+
 (defun my-ai-add-project-context (&optional _state)
-  "Adds extracts from files found using keywords to the query."
+  "Add the source file and any relevant files to the request."
   (let ((root (and (boundp 'my-project-path) my-project-path)))
     (when (and root (file-directory-p root))
       (let* ((prompt (buffer-substring-no-properties
                       (point-min) (point-max)))
+             (source-buffer (my-ai-context--source-buffer root))
+             (source-file
+              (when source-buffer
+                (buffer-local-value 'buffer-file-name source-buffer)))
              (files (my-ai-context--find-files prompt root)))
-        (when files
-          (goto-char (point-max))
-          (insert "\n\n--- Extraits de fichiers du projet ---")
-          (dolist (relative-path
-                   (cl-subseq files 0 (min my-ai-context-max-files
-                                          (length files))))
-            (let ((full-path (expand-file-name relative-path root)))
-              (unless (file-readable-p full-path)
-                (user-error "Fichier de contexte illisible : %s"
-                            relative-path))
-              (insert (format "\n\n--- %s ---\n" relative-path))
-              (let ((size (file-attribute-size
-                           (file-attributes full-path))))
-                (insert-file-contents
-                 full-path nil 0 my-ai-context-max-file-chars)
-                (when (> size my-ai-context-max-file-chars)
-                  (insert "\n[Extrait tronqué pour limiter le contexte.]"))))))))))
+        (unless (and (listp files) (cl-every #'stringp files))
+          (user-error "The context search returned an invalid result"))
+        (when source-file
+          (setq files
+                (cl-remove-if
+                 (lambda (relative-path)
+                   (equal (expand-file-name relative-path root)
+                          (expand-file-name source-file)))
+                 files)))
+        (let* ((search-limit
+                (max 0 (- my-ai-context-max-files
+                          (if source-buffer 1 0))))
+               (selected-files
+                (cl-subseq files 0
+                           (min search-limit (length files)))))
+          (when (or source-buffer selected-files)
+            (goto-char (point-max))
+            (insert "\n\n--- Automatic project context ---")
+            (when source-buffer
+              (insert
+               (format "\n\n--- File open near the cursor : %s ---\n"
+                       (file-relative-name source-file root)))
+              (insert (my-ai-context--buffer-excerpt source-buffer)))
+            (dolist (relative-path selected-files)
+              (let ((full-path (expand-file-name relative-path root)))
+                (unless (file-readable-p full-path)
+                  (user-error "Unreadable context file : %s"
+                              relative-path))
+                (insert (format "\n\n--- %s ---\n" relative-path))
+                (let ((size (file-attribute-size
+                             (file-attributes full-path))))
+                  (insert-file-contents
+                   full-path nil 0 my-ai-context-max-file-chars)
+                  (when (> size my-ai-context-max-file-chars)
+                    (insert
+                     "\n[Excerpt truncated to limit the context.]")))))))))))
 
 ;; Add the extracts after processing the manual context from gptel.
 (add-hook 'gptel-prompt-transform-functions
