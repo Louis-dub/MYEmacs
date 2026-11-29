@@ -119,6 +119,124 @@
 
 (setq gptel-tools (list (gptel-get-tool "list_directory") (gptel-get-tool "read_file") (gptel-get-tool "search_project")))
 
+;; Project automatic context
+(require 'cl-lib)
+
+(defconst my-ai-context-max-files 3
+  "Maximum number of files added automatically.")
+
+(defconst my-ai-context-max-file-chars 4500
+  "Maximum number of characters read from each file.")
+
+(defconst my-ai-context-stop-words
+  '("alors" "avec" "aussi" "dans" "depuis" "est-ce" "faire" "fait"
+    "mais" "même" "pour" "pourquoi" "quand" "quelle" "quelles"
+    "quels" "comment" "this" "that" "what" "when" "where" "which"
+    "with" "from" "does" "have" "show" "tell" "explain" "please"
+    "about" "code" "file" "fichier" "fonction" "function")
+  "Mots trop généraux pour aider à retrouver des fichiers.")
+
+(defun my-ai-context--keywords (text)
+  "Extract up to eight useful words from TEXT to search for within the project."
+  (let ((words (delete-dups
+                (split-string (downcase text) "[^[:alnum:]_]+" t))))
+    (setq words
+          (cl-remove-if
+           (lambda (word)
+             (or (< (length word) 4)
+                 (member word my-ai-context-stop-words)))
+           words))
+    (cl-subseq words 0 (min 8 (length words)))))
+
+(defun my-ai-context--file-score (path words)
+  "Count how many instances of the word ‘WORDS’ appear in the PATH."
+  (cl-count-if
+   (lambda (word)
+     (string-match-p (regexp-quote word) (downcase path)))
+   words))
+
+(defun my-ai-context--find-files (text root)
+  "Search ROOT for files containing the words in TEXT."
+  (let ((words (my-ai-context--keywords text)))
+    (when words
+      (unless (executable-find "rg")
+        (user-error "Le contexte automatique nécessite ripgrep (rg)"))
+      (let ((output (generate-new-buffer " *my-ai-rg-output*")))
+        (unwind-protect
+            (let* ((default-directory (file-name-as-directory root))
+                   (args
+                    (append
+                     '("--files-with-matches"
+                       "--max-count" "1"
+                       "--max-filesize" "1M"
+                       "--no-messages"
+                       "--glob" "!**/node_modules/**"
+                       "--glob" "!**/vendor/**"
+                       "--glob" "!**/dist/**"
+                       "--glob" "!**/build/**"
+                       "--glob" "!**/.env*"
+                       "--glob" "!**/*.pem"
+                       "--glob" "!**/*.key")
+                     (cl-mapcan
+                      (lambda (word)
+                        (list "-e" (regexp-quote word)))
+                      words)
+                     '(".")))
+                   (status
+                    (apply #'call-process "rg" nil output nil args)))
+              (cond
+               ((= status 1) nil)
+               ((/= status 0)
+                (user-error "La recherche de contexte a échoué (rg, code %s)"
+                            status))
+               (t
+                (let ((files
+                       (with-current-buffer output
+                         (split-string (buffer-string) "\n" t))))
+                  (setq files
+                        (cl-remove-if-not
+                         (lambda (relative-path)
+                           (let ((full-path
+                                  (expand-file-name relative-path root)))
+                             (and (file-regular-p full-path)
+                                  (file-in-directory-p full-path root))))
+                         (delete-dups files)))
+                                    (cl-stable-sort
+                   files
+                   (lambda (left right)
+                     (> (my-ai-context--file-score left words)
+                        (my-ai-context--file-score right words))))))
+          (kill-buffer output))))))))
+
+(defun my-ai-add-project-context (&optional _state)
+  "Adds extracts from files found using keywords to the query."
+  (let ((root (and (boundp 'my-project-path) my-project-path)))
+    (when (and root (file-directory-p root))
+      (let* ((prompt (buffer-substring-no-properties
+                      (point-min) (point-max)))
+             (files (my-ai-context--find-files prompt root)))
+        (when files
+          (goto-char (point-max))
+          (insert "\n\n--- Extraits de fichiers du projet ---")
+          (dolist (relative-path
+                   (cl-subseq files 0 (min my-ai-context-max-files
+                                          (length files))))
+            (let ((full-path (expand-file-name relative-path root)))
+              (unless (file-readable-p full-path)
+                (user-error "Fichier de contexte illisible : %s"
+                            relative-path))
+              (insert (format "\n\n--- %s ---\n" relative-path))
+              (let ((size (file-attribute-size
+                           (file-attributes full-path))))
+                (insert-file-contents
+                 full-path nil 0 my-ai-context-max-file-chars)
+                (when (> size my-ai-context-max-file-chars)
+                  (insert "\n[Extrait tronqué pour limiter le contexte.]"))))))))))
+
+;; Add the extracts after processing the manual context from gptel.
+(add-hook 'gptel-prompt-transform-functions
+          #'my-ai-add-project-context
+          t)
 
 ;; =========================================================
 ;; Directives système pour Devstral
@@ -137,14 +255,38 @@
     (message "gptel directive -> %s" next)))
 
 (setf (alist-get 'default gptel-directives)
-      "You are a code assistant for the project open in Emacs. Use your tools to explore it.
-1. Search with short English word stems that cover variants (\"rotat\" rather than \"rotate\" or \"rotation\"), even if the question is in French. If nothing is found, try other stems.
-2. Never guess a path: call list_directory on \".\" first, then on the relevant subfolders.
-3. Search results are only excerpts: after every search, call read_file on the relevant files before answering.
-4. After reading a file, search for the exact name of its main functions to find who calls them (for example \"apply_rotation\"), and read those files too: callers show what triggers the code (events, initialization).
-5. For a calculation, write the formula, then explain each term using the real code.
-6. Describe only what the code you read actually does. Do not add textbook explanations, general properties or definitions (for example \"this algorithm is stable\" or \"isometric means...\"): if it is not visible in the code, leave it out. If a step is in a file you have not read, read it first.
-7. Answer in the language of the question.")
+      "You are the development assistant for the project open in Emacs.
+Respond in the user’s language. Explain your choices clearly without unnecessary jargon.
+
+PROJECT CONTEXT
+- The automatic context contains only a few file snippets: it may be incomplete or may not include the relevant file.
+- For any response that depends on the project, check the snippets and use the available tools to search for and read the necessary files.
+- The project tools currently available are `list_directory`, `search_project` and `read_file`. These allow you to explore and read the project, but not to modify files, run commands or access Git.
+- Never claim to have read a file, modified code, run a test, executed a command or accessed Git if you have not actually done so using an available tool.
+- If any information is missing after your searches, state precisely: ‘I need file X to answer correctly’, then explain why. Never guess the contents of a file or a path.
+
+EXPLORATION
+- To find code, use `search_project` with the exact name of a symbol or relevant keywords. Try a root word if the first search yields no results.
+- Search results are snippets, not sufficient proof of behaviour: read the relevant files using `read_file` before drawing any conclusions.
+- If a path is unknown, use `list_directory` to find it rather than making it up.
+- To understand how a function works, also look for where it is called and read the files that trigger its execution.
+- Take files explicitly added by the user into account as context, without assuming they represent the entire project.
+
+MODIFICATIONS
+- When editing tools are available and the user requests a change, first inspect the relevant code and its usage, then make a targeted change that adheres to the project’s conventions.
+- Do not modify files without an explicit request.
+- If no editing tools are available, explain this limitation and provide the code or a patch that the user can apply themselves.
+- For an interface change, first identify the components, styles, colours and conventions already in use. Maintain a consistent appearance, particularly with Tailwind or the project’s equivalent.
+
+VERIFICATION AND TOOLS
+- If terminal tools are available and the user requests verification, run the most relevant tests, build or linter and report the actual commands and results.
+- If these tools are not available, provide the commands to be executed without claiming to have run them.
+- Do not execute destructive commands without an explicit request.
+- If Git tools are available, use them to examine the status, diff or history where relevant. Do not create commits or push anything without an explicit request.
+
+Present observed facts separately from suggestions. If a necessary step cannot be verified using the available tools, state this clearly and request the missing file or information.")
+
+(setq-default gptel--system-message (alist-get 'default gptel-directives))
 
 (setf (alist-get 'tutor gptel-directives)
       "You are a coding tutor. The user learns a technology by building a project and wants YOU to explain the notions and functions so they can write the code themselves, without reading the docs.
