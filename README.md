@@ -175,14 +175,16 @@ These shortcuts are enabled by `cua-mode` for a familiar editing experience.
 ---
 
 ### Artificial Intelligence
+The AI configuration entry point is `config-ia.el`; its modules are in `AI/`.
+
  | **Shortcut** | **Command**                 | **Description**                        |
  |--------------|-----------------------------|----------------------------------------|
- | `C-S-i`      | `gptel`                     | Open the codeLlama interaction buffer. |
- | `C-c RET`    | `gptel-send`                | Send selected region to codeLlama.     |
- | `C-c m`      | `gptel-menu`                | Open the menu to change the ia model.  |
- | `C-c f`      | `gptel-add-menu`            | Add file to the conversation.          |
- | `C-c f`      | `gptel-context-remove-all`  | Remove files from the conversation.    |
- | `C-c d`      | `my-cycle-gptel-directives` | Switch directives                      |
+ | `C-S-i`      | `my-ai-open-chat`           | Open the AI chat and retain the current project file as context. |
+ | `C-c RET`    | `gptel-send`                | Send the message to the model.         |
+ | `C-c m`      | `gptel-switch-model`        | Switch to the next configured model.   |
+ | `C-c f`      | `gptel-add-file`            | Add a file to the conversation.        |
+ | `C-c r`      | `gptel-context-remove-all`  | Remove files from the conversation.    |
+ | `C-c d`      | `my-cycle-gptel-directives` | Switch between system directives.      |
 
 ---
 

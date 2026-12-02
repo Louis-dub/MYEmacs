@@ -1,0 +1,142 @@
+;;; ai-project-tools.el --- Project and Git tools for gptel -*- lexical-binding: t; -*-
+
+(require 'gptel)
+
+(defvar my-project-path nil
+  "Root directory of the project currently open in Emacs.")
+
+(defun my-require-project ()
+  "Return the open project root or report that none is open."
+  (if (null my-project-path)
+      (user-error "No project is open")
+    my-project-path))
+
+(defun my-project-full-path (path)
+  "Return PATH expanded under the project root."
+  (let ((file (expand-file-name path (my-require-project))))
+    (unless (file-in-directory-p file my-project-path)
+      (user-error "File is outside the project"))
+    file))
+
+(defun my-tool-list-directory (path)
+  "Return the files and subdirectories of project-relative PATH."
+  (let ((full-path (my-project-full-path path)))
+    (mapconcat (lambda (file)
+                 (if (file-directory-p file)
+                     (concat (file-name-nondirectory file) "/")
+                   (file-name-nondirectory file)))
+               (directory-files full-path t directory-files-no-dot-files-regexp)
+               "\n")))
+
+(gptel-make-tool
+ :name "list_directory"
+ :function #'my-tool-list-directory
+ :description "Lists the files and subfolders of a folder in the project. Folders end with a slash."
+ :args '((:name "path"
+                :type string
+                :description "Path of the folder, relative to the project root. Use \".\" for the root itself."))
+ :category "Project")
+
+(defun my-tool-read-file (path)
+  "Return the contents of project-relative file PATH."
+  (let ((full-path (my-project-full-path path)))
+    (with-temp-buffer
+      (insert-file-contents full-path)
+      (buffer-string))))
+
+(gptel-make-tool
+ :name "read_file"
+ :function #'my-tool-read-file
+ :description "Reads and returns the full text content of a file in the project. Use list_directory first to find file paths."
+ :args '((:name "path"
+                :type string
+                :description "Path of the file, relative to the project root, for example \"src/main.c\"."))
+ :category "Project")
+
+(defun my-tool-search-project (pattern)
+  "Search the project for regular expression PATTERN."
+  (let ((default-directory (my-require-project)))
+    (mapconcat #'identity
+               (process-lines-ignore-status
+                "rg" "--line-number" "--no-heading" "-e" pattern ".")
+               "\n")))
+
+(gptel-make-tool
+ :name "search_project"
+ :function #'my-tool-search-project
+ :description "Searches the project for a regular expression and returns matching lines, one per line, formatted as file:line:text. Use short word stems that cover variants (for example \"rotat\" matches both \"rotate\" and \"rotation\", \"iso\" matches \"isometric\"). To find where a function is called, search its exact name. These lines are only excerpts: you MUST use read_file on the relevant files before answering anything about how the code works."
+ :args '((:name "pattern"
+                :type string
+                :description "A regular expression to search for in file contents."))
+ :category "Project")
+
+(defconst my-ai-git-max-diff-chars 12000
+  "Maximum number of diff characters returned to the model.")
+
+(defun my-tool-git-info (operation)
+  "Return read-only Git information for the open project."
+  (let* ((root (expand-file-name (my-require-project)))
+         (output-buffer (generate-new-buffer " *my-ai-git-output*")))
+    (unwind-protect
+        (progn
+          (when (file-remote-p root)
+            (user-error "The Git tool does not support remote project directories"))
+          (unless (file-directory-p root)
+            (user-error "The open project directory does not exist: %s" root))
+          (let ((check-status
+                 (process-file "git" nil output-buffer nil
+                               "-C" root "rev-parse" "--show-toplevel")))
+            (unless (and (integerp check-status) (= check-status 0))
+              (user-error "Git could not inspect the project directory: %s"
+                          (with-current-buffer output-buffer
+                            (buffer-string)))))
+          (with-current-buffer output-buffer
+            (erase-buffer))
+          (let* ((args
+                  (pcase operation
+                    ("branch" '("branch" "--show-current"))
+                    ("status" '("status" "--short" "--branch"))
+                    ("diff" '("diff" "--no-ext-diff" "--unified=2" "HEAD" "--"))
+                    ("log" '("log" "-5" "--oneline" "--decorate"))
+                    ("commit" '("show" "-1" "--stat" "--oneline" "--decorate"))
+                    (_ (user-error "Unknown Git operation: %s" operation))))
+                 (status
+                  (apply #'process-file "git" nil output-buffer nil
+                         "-C" root args)))
+            (unless (and (integerp status) (= status 0))
+              (user-error "Git operation %s failed: %s"
+                          operation
+                          (with-current-buffer output-buffer
+                            (buffer-string))))
+            (let ((result
+                   (with-current-buffer output-buffer
+                     (buffer-string))))
+              (if (and (equal operation "diff")
+                       (> (length result) my-ai-git-max-diff-chars))
+                  (concat
+                   (substring result 0 my-ai-git-max-diff-chars)
+                   "\n[Diff truncated to limit the context.]")
+                (if (and (equal operation "diff")
+                         (equal result ""))
+                    "No changes relative to HEAD."
+                  result)))))
+      (when (buffer-live-p output-buffer)
+        (kill-buffer output-buffer)))))
+
+(gptel-make-tool
+ :name "git_project_info"
+ :function #'my-tool-git-info
+ :description "Consults Git in the open project. The operation must be exactly one of: branch, status, diff, log, commit. This tool is read-only."
+ :args '((:name "operation"
+                :type string
+                :description "Git information to retrieve: branch, status, diff, log, or commit."))
+ :category "Git")
+
+(setq gptel-tools
+      (list (gptel-get-tool "list_directory")
+            (gptel-get-tool "read_file")
+            (gptel-get-tool "search_project")
+            (gptel-get-tool "git_project_info")))
+
+(provide 'ai-project-tools)
+;;; ai-project-tools.el ends here
