@@ -14,7 +14,7 @@
 ;; ============================================================
 ;; Buffer of the project file associated with the chat.
 (defvar my-ai-source-buffer nil
-  "Buffer du fichier de projet associé au chat IA.")
+  "Buffer of the project file associated with the AI chat.")
 
 (defun my-ai-open-chat ()
   "Open the gptel chat and save the current project file."
@@ -71,7 +71,7 @@
   "Find full path for a file / folder"
   (let ((file (expand-file-name path (my-require-project))))
     (unless (file-in-directory-p file my-project-path)
-      (user-error "File not in Project"))
+      (user-error "File is outside the project"))
     file))
 
 (defun my-tool-list-directory (path)
@@ -134,7 +134,74 @@
                 :description "A regular expression to search for in file contents."))
  :category "Tool")
 
-(setq gptel-tools (list (gptel-get-tool "list_directory") (gptel-get-tool "read_file") (gptel-get-tool "search_project")))
+;; Git output is capped to avoid sending an oversized diff to the model.
+(defconst my-ai-git-max-diff-chars 12000
+  "Maximum number of diff characters returned to the model.")
+
+(defun my-tool-git-info (operation)
+  "Return read-only Git information for the open project."
+  (let* ((root (expand-file-name (my-require-project)))
+         (output-buffer (generate-new-buffer " *my-ai-git-output*")))
+    (unwind-protect
+        (progn
+          (when (file-remote-p root)
+            (user-error "The Git tool does not support remote project directories"))
+          (unless (file-directory-p root)
+            (user-error "The open project directory does not exist: %s" root))
+          (let ((check-status
+                 (process-file "git" nil output-buffer nil
+                               "-C" root "rev-parse" "--show-toplevel")))
+            (unless (and (integerp check-status) (= check-status 0))
+              (user-error "Git could not inspect the project directory: %s"
+                          (with-current-buffer output-buffer
+                            (buffer-string)))))
+          (with-current-buffer output-buffer
+            (erase-buffer))
+          (let* ((args
+                  (pcase operation
+                    ("branch" '("branch" "--show-current"))
+                    ("status" '("status" "--short" "--branch"))
+                    ("diff" '("diff" "--no-ext-diff" "--unified=2" "HEAD" "--"))
+                    ("log" '("log" "-5" "--oneline" "--decorate"))
+                    ("commit" '("show" "-1" "--stat" "--oneline" "--decorate"))
+                    (_ (user-error "Unknown Git operation: %s" operation))))
+                 (status
+                  (apply #'process-file "git" nil output-buffer nil
+                         "-C" root args)))
+            (unless (and (integerp status) (= status 0))
+              (user-error "Git operation %s failed: %s"
+                          operation
+                          (with-current-buffer output-buffer
+                            (buffer-string))))
+            (let ((result
+                   (with-current-buffer output-buffer
+                     (buffer-string))))
+              (if (and (equal operation "diff")
+                       (> (length result) my-ai-git-max-diff-chars))
+                  (concat
+                   (substring result 0 my-ai-git-max-diff-chars)
+                   "\n[Diff truncated to limit the context.]")
+                (if (and (equal operation "diff")
+                         (equal result ""))
+                    "No changes relative to HEAD."
+                  result)))))
+      (when (buffer-live-p output-buffer)
+        (kill-buffer output-buffer)))))
+
+(gptel-make-tool
+ :name "git_project_info"
+ :function #'my-tool-git-info
+ :description "Consults Git in the open project. The operation must be exactly one of: branch, status, diff, log, commit. This tool is read-only."
+ :args '((:name "operation"
+                :type string
+                :description "Git information to retrieve: branch, status, diff, log, or commit."))
+ :category "Git")
+
+(setq gptel-tools
+      (list (gptel-get-tool "list_directory")
+            (gptel-get-tool "read_file")
+            (gptel-get-tool "search_project")
+            (gptel-get-tool "git_project_info")))
 
 ;; Project automatic context
 (require 'cl-lib)
@@ -151,7 +218,7 @@
     "quels" "comment" "this" "that" "what" "when" "where" "which"
     "with" "from" "does" "have" "show" "tell" "explain" "please"
     "about" "code" "file" "fichier" "fonction" "function")
-  "Mots trop généraux pour aider à retrouver des fichiers.")
+  "Common words that are not useful for locating files.")
 
 (defun my-ai-context--keywords (text)
   "Extract up to eight useful words from TEXT to search for within the project."
@@ -177,7 +244,7 @@
   (let ((words (my-ai-context--keywords text)))
     (when words
       (unless (executable-find "rg")
-        (user-error "Le contexte automatique nécessite ripgrep (rg)"))
+        (user-error "Automatic project context requires ripgrep (rg)"))
       (let ((output (generate-new-buffer " *my-ai-rg-output*")))
         (unwind-protect
             (let* ((default-directory (file-name-as-directory root))
@@ -204,7 +271,7 @@
               (cond
                ((= status 1) nil)
                ((/= status 0)
-                (user-error "La recherche de contexte a échoué (rg, code %s)"
+                (user-error "Project context search failed (rg, exit code %s)"
                             status))
                (t
                 (let ((files
@@ -224,6 +291,94 @@
                      (> (my-ai-context--file-score left words)
                         (my-ai-context--file-score right words))))))
           (kill-buffer output))))))))
+
+;; Syntax words to ignore when the cursor is on them.
+(defconst my-ai-context-generic-symbols
+  '("if" "else" "for" "while" "return" "switch" "case"
+    "class" "struct" "def" "func" "function" "const" "let" "var"
+    "true" "false" "null" "nil" "self" "this" "int" "void" "char")
+  "Words that usually do not refer to project symbols.")
+
+(defun my-ai-context--source-symbol ()
+  "Return the symbol at point in the source buffer, excluding generic words."
+  (let ((symbol (thing-at-point 'symbol t)))
+    (when (and symbol
+               (>= (length symbol) 3)
+               (not (member (downcase symbol)
+                            my-ai-context-generic-symbols)))
+      symbol)))
+
+(defun my-ai-context--find-symbol-files (symbol root)
+  "Search ROOT for files containing the exact symbol SYMBOL."
+  (when (and (stringp symbol) (> (length symbol) 0))
+    (unless (executable-find "rg")
+      (user-error "Automatic project context requires ripgrep (rg)"))
+    (let ((default-directory (file-name-as-directory root)))
+      (with-temp-buffer
+        (let* ((args
+                (append
+                 '("--files-with-matches"
+                   "--max-count" "1"
+                   "--max-filesize" "1M"
+                   "--no-messages"
+                   "--fixed-strings"
+                   "--word-regexp"
+                   "--glob" "!**/node_modules/**"
+                   "--glob" "!**/vendor/**"
+                   "--glob" "!**/dist/**"
+                   "--glob" "!**/build/**"
+                   "--glob" "!**/.env*"
+                   "--glob" "!**/*.pem"
+                   "--glob" "!**/*.key")
+                 (list "-e" symbol ".")))
+               (status (apply #'call-process "rg" nil t nil args)))
+          (cond
+           ((= status 1) nil)
+           ((/= status 0)
+            (user-error "Symbol search failed (rg, exit code %s)"
+                        status))
+           (t
+            (let ((files
+                   (cl-remove-if-not
+                    (lambda (relative-path)
+                      (let ((full-path
+                             (expand-file-name relative-path root)))
+                        (and (file-regular-p full-path)
+                             (file-in-directory-p full-path root))))
+                    (delete-dups (split-string (buffer-string) "\n" t))))
+              (cl-stable-sort
+               files
+               (lambda (left right)
+                 (> (my-ai-context--file-score left (list symbol))
+                    (my-ai-context--file-score right (list symbol))))))))))))))
+
+(defun my-ai-context--read-symbol-matches (file symbol)
+  "Return the lines surrounding occurrences of SYMBOL in FILE."
+  (with-temp-buffer
+    (let* ((args
+            (list "--line-number"
+                  "--no-heading"
+                  "--color" "never"
+                  "--fixed-strings"
+                  "--word-regexp"
+                  "--context" "3"
+                  "--max-count" "3"
+                  "-e" symbol file))
+           (status (apply #'call-process "rg" nil t nil args)))
+      (cond
+       ((= status 0)
+        (let ((text (buffer-string)))
+          (if (> (length text) my-ai-context-max-file-chars)
+              (concat
+               (substring text 0 my-ai-context-max-file-chars)
+               "\n[Excerpt truncated to limit the context.]")
+            text)))
+       ((= status 1)
+        (user-error "Symbol %s is no longer present in %s"
+                    symbol file))
+       (t
+        (user-error "Reading symbol references failed (rg, exit code %s)"
+                    status))))))
 
 (defun my-ai-context--source-buffer (root)
   "Returns the source buffer if it is a secure file in ROOT."
@@ -257,7 +412,7 @@
          "")))))
 
 (defun my-ai-add-project-context (&optional _state)
-  "Add the source file and any relevant files to the request."
+  "Add the source file and related files to the request."
   (let ((root (and (boundp 'my-project-path) my-project-path)))
     (when (and root (file-directory-p root))
       (let* ((prompt (buffer-substring-no-properties
@@ -266,17 +421,37 @@
              (source-file
               (when source-buffer
                 (buffer-local-value 'buffer-file-name source-buffer)))
-             (files (my-ai-context--find-files prompt root)))
-        (unless (and (listp files) (cl-every #'stringp files))
-          (user-error "The context search returned an invalid result"))
+             (source-symbol
+              (when source-buffer
+                (with-current-buffer source-buffer
+                  (my-ai-context--source-symbol))))
+             (symbol-files
+              (if source-symbol
+                  (my-ai-context--find-symbol-files source-symbol root)
+                nil))
+             (keyword-files (my-ai-context--find-files prompt root)))
+        (unless (and (listp symbol-files)
+                     (cl-every #'stringp symbol-files)
+                     (listp keyword-files)
+                     (cl-every #'stringp keyword-files))
+          (user-error "Automatic context search returned an invalid result"))
         (when source-file
-          (setq files
-                (cl-remove-if
+          (let ((is-source-file
                  (lambda (relative-path)
                    (equal (expand-file-name relative-path root)
-                          (expand-file-name source-file)))
-                 files)))
-        (let* ((search-limit
+                          (expand-file-name source-file)))))
+            (setq symbol-files
+                  (cl-remove-if is-source-file symbol-files)
+                  keyword-files
+                  (cl-remove-if is-source-file keyword-files))))
+        (let* ((files
+                (append
+                 symbol-files
+                 (cl-remove-if
+                  (lambda (relative-path)
+                    (member relative-path symbol-files))
+                  keyword-files)))
+               (search-limit
                 (max 0 (- my-ai-context-max-files
                           (if source-buffer 1 0))))
                (selected-files
@@ -287,22 +462,32 @@
             (insert "\n\n--- Automatic project context ---")
             (when source-buffer
               (insert
-               (format "\n\n--- File open near the cursor : %s ---\n"
+               (format "\n\n--- Source file near point: %s ---\n"
                        (file-relative-name source-file root)))
               (insert (my-ai-context--buffer-excerpt source-buffer)))
             (dolist (relative-path selected-files)
-              (let ((full-path (expand-file-name relative-path root)))
+              (let* ((full-path (expand-file-name relative-path root))
+                     (symbol-match (member relative-path symbol-files)))
                 (unless (file-readable-p full-path)
-                  (user-error "Unreadable context file : %s"
+                  (user-error "Fichier de contexte illisible : %s"
                               relative-path))
-                (insert (format "\n\n--- %s ---\n" relative-path))
-                (let ((size (file-attribute-size
-                             (file-attributes full-path))))
-                  (insert-file-contents
-                   full-path nil 0 my-ai-context-max-file-chars)
-                  (when (> size my-ai-context-max-file-chars)
+                (insert
+                 (format "\n\n--- %s%s ---\n"
+                         relative-path
+                         (if symbol-match
+                             (format " : references to %s" source-symbol)
+                           " : keyword match")))
+                (if symbol-match
                     (insert
-                     "\n[Excerpt truncated to limit the context.]")))))))))))
+                     (my-ai-context--read-symbol-matches
+                      full-path source-symbol))
+                  (let ((size (file-attribute-size
+                               (file-attributes full-path))))
+                    (insert-file-contents
+                     full-path nil 0 my-ai-context-max-file-chars)
+                    (when (> size my-ai-context-max-file-chars)
+                      (insert
+                       "\n[Excerpt truncated to limit the context.]"))))))))))))
 
 ;; Add the extracts after processing the manual context from gptel.
 (add-hook 'gptel-prompt-transform-functions
@@ -310,7 +495,7 @@
           t)
 
 ;; =========================================================
-;; Directives système pour Devstral
+;; System directives for Devstral
 ;; =========================================================
 (defvar my-current-directive-key 'default
   "Key of the directive currently used by gptel.")
