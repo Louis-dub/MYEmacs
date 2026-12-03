@@ -70,6 +70,120 @@
                 :description "A regular expression to search for in file contents."))
  :category "Project")
 
+(defconst my-ai-command-allowed-programs
+  '("make" "cmake" "ctest" "ninja"
+    "npm" "pnpm" "yarn" "bun"
+    "python" "python3" "pytest" "uv" "poetry" "tox"
+    "cargo" "go" "dotnet" "mvn" "gradle" "mix"
+    "bundle" "rake" "composer" "php"
+    "ruff" "mypy" "flake8" "eslint" "prettier"
+    "swift" "xcodebuild")
+  "Executables permitted by the project command tool.")
+
+(defconst my-ai-command-timeout-seconds 120
+  "Maximum time allowed for a project command.")
+
+(defconst my-ai-command-max-output-chars 20000
+  "Maximum command output returned to gptel.")
+
+(defvar my-ai-command-run-counter 0
+  "Counter used to generate unique project command process names.")
+
+(defun my-tool-run-project-command (command)
+  "Run a confirmed project COMMAND and return its output and exit status."
+  (let* ((root (file-name-as-directory
+                (expand-file-name (my-require-project))))
+         (arguments
+          (condition-case err
+              (split-string-and-unquote command)
+            (error
+             (user-error "Invalid command syntax: %s"
+                         (error-message-string err))))))
+    (when (file-remote-p root)
+      (user-error "Project commands cannot run in remote directories"))
+    (unless (file-directory-p root)
+      (user-error "The open project directory does not exist: %s" root))
+    (when (or (not (stringp command))
+              (string-empty-p command)
+              (> (length command) 2000))
+      (user-error "Command must contain between 1 and 2000 characters"))
+    (when (string-match-p "[\n\r;&|<>`$]" command)
+      (user-error "Use one command without shell operators"))
+    (unless arguments
+      (user-error "No command was provided"))
+    (let* ((program (car arguments))
+           (executable
+            (progn
+              (unless (member program my-ai-command-allowed-programs)
+                (user-error "Executable is not allowed: %s" program))
+              (or (executable-find program)
+                  (user-error "Executable not found: %s" program)))))
+      (unless (yes-or-no-p
+               (format "Run this command?\n\n%s\n\nDirectory: %s "
+                       command root))
+        (user-error "Project command cancelled"))
+      (let ((output-buffer (generate-new-buffer " *my-ai-command-output*"))
+            (output-truncated nil)
+            process)
+        (unwind-protect
+            (let ((default-directory root))
+              (setq my-ai-command-run-counter
+                    (1+ my-ai-command-run-counter))
+              (setq process
+                    (make-process
+                     :name (format "my-ai-project-command-%d"
+                                   my-ai-command-run-counter)
+                     :buffer nil
+                     :command (cons executable (cdr arguments))
+                     :connection-type 'pipe
+                     :noquery t
+                     :filter
+                     (lambda (_process chunk)
+                       (let ((remaining
+                              (- my-ai-command-max-output-chars
+                                 (with-current-buffer output-buffer
+                                   (buffer-size)))))
+                         (when (> (length chunk) remaining)
+                           (setq output-truncated t))
+                         (when (> remaining 0)
+                           (with-current-buffer output-buffer
+                             (insert
+                              (substring chunk 0
+                                         (min remaining
+                                              (length chunk))))))))))
+              (let ((deadline (+ (float-time)
+                                 my-ai-command-timeout-seconds)))
+                (while (process-live-p process)
+                  (accept-process-output process 0.1)
+                  (when (> (float-time) deadline)
+                    (delete-process process)
+                    (user-error "Command timed out after %s seconds: %s"
+                                my-ai-command-timeout-seconds command))))
+              (let ((output
+                     (with-current-buffer output-buffer
+                       (buffer-string))))
+                (format "Command: %s\nDirectory: %s\nExit code: %d\n%s%s"
+                        command
+                        root
+                        (process-exit-status process)
+                        (if (string-empty-p output) "[No output]" output)
+                        (if output-truncated
+                            "\n[Output truncated at the configured limit.]"
+                          ""))))
+          (when (and process (process-live-p process))
+            (delete-process process))
+          (when (buffer-live-p output-buffer)
+            (kill-buffer output-buffer)))))))
+
+(gptel-make-tool
+ :name "run_project_command"
+ :function #'my-tool-run-project-command
+ :description "Runs one project test, build, or lint command. First inspect the project's README and build or package files to find a relevant command. The user must confirm the exact command and project directory in Emacs before it runs. Use one command only; shell operators are rejected. The result includes the exit code and captured output."
+ :args '((:name "command"
+                :type string
+                :description "A single project test, build, or lint command, for example \"make test\" or \"npm run lint\"."))
+ :category "Project")
+
 (defconst my-ai-git-max-diff-chars 12000
   "Maximum number of diff characters returned to the model.")
 
@@ -136,7 +250,8 @@
       (list (gptel-get-tool "list_directory")
             (gptel-get-tool "read_file")
             (gptel-get-tool "search_project")
-            (gptel-get-tool "git_project_info")))
+            (gptel-get-tool "git_project_info")
+            (gptel-get-tool "run_project_command")))
 
 (provide 'ai-project-tools)
 ;;; ai-project-tools.el ends here
