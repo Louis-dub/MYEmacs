@@ -9,6 +9,18 @@
 (defconst my-ai-context-max-file-chars 4500
   "Maximum number of characters read from each file.")
 
+(defconst my-ai-debug-context-max-chars 4300
+  "Maximum number of automatic context characters added to a debug request.")
+
+(defconst my-ai-debug-request-max-chars 6000
+  "Maximum number of user-prompt and automatic-context characters for debug.")
+
+(defconst my-ai-debug-max-files 3
+  "Maximum number of project files included in a debug request.")
+
+(defconst my-ai-debug-file-max-chars 1500
+  "Maximum number of characters read from each file in a debug request.")
+
 (defconst my-ai-context-stop-words
   '("alors" "avec" "aussi" "dans" "depuis" "est-ce" "faire" "fait"
     "mais" "même" "pour" "pourquoi" "quand" "quelle" "quelles"
@@ -16,6 +28,17 @@
     "with" "from" "does" "have" "show" "tell" "explain" "please"
     "about" "code" "file" "fichier" "fonction" "function")
   "Common words that are not useful for locating files.")
+
+(defun my-ai-context--limit-text (text limit marker)
+  "Return TEXT shortened to LIMIT characters, using MARKER if necessary."
+  (cond
+   ((<= limit 0) "")
+   ((<= (length text) limit) text)
+   ((<= limit (length marker))
+    (substring marker 0 limit))
+   (t
+    (concat (substring text 0 (- limit (length marker)))
+            marker))))
 
 (defun my-ai-context--keywords (text)
   "Extract up to eight useful words from TEXT to search for within the project."
@@ -148,10 +171,11 @@
                  (> (my-ai-context--file-score left (list symbol))
                     (my-ai-context--file-score right (list symbol)))))))))))))
 
-(defun my-ai-context--read-symbol-matches (file symbol)
+(defun my-ai-context--read-symbol-matches (file symbol &optional max-chars)
   "Return the lines surrounding occurrences of SYMBOL in FILE."
   (with-temp-buffer
-    (let* ((args
+    (let* ((limit (or max-chars my-ai-context-max-file-chars))
+           (args
             (list "--line-number"
                   "--no-heading"
                   "--color" "never"
@@ -163,17 +187,44 @@
            (status (apply #'call-process "rg" nil t nil args)))
       (cond
        ((= status 0)
-        (let ((text (buffer-string)))
-          (if (> (length text) my-ai-context-max-file-chars)
-              (concat
-               (substring text 0 my-ai-context-max-file-chars)
-               "\n[Excerpt truncated to limit the context.]")
-            text)))
+        (my-ai-context--limit-text
+         (buffer-string) limit
+         "\n[Excerpt shortened to the character limit.]"))
        ((= status 1)
         (user-error "Symbol %s is no longer present in %s"
                     symbol file))
        (t
         (user-error "Reading symbol references failed (rg, exit code %s)"
+                    status))))))
+
+(defun my-ai-context--read-keyword-matches (file words max-chars)
+  "Return numbered excerpts around WORDS in FILE, limited to MAX-CHARS."
+  (with-temp-buffer
+    (let* ((args
+            (append
+             '("--line-number"
+               "--no-heading"
+               "--color" "never"
+               "--fixed-strings"
+               "--max-columns" "500"
+               "--max-columns-preview"
+               "--context" "2"
+               "--max-count" "2")
+             (cl-mapcan
+              (lambda (word)
+                (list "-e" word))
+              words)
+             (list file)))
+           (status (apply #'call-process "rg" nil t nil args)))
+      (cond
+       ((= status 0)
+        (my-ai-context--limit-text
+         (buffer-string) max-chars
+         "\n[Excerpt shortened to the character limit.]"))
+       ((= status 1)
+        (user-error "Keyword matches are no longer present in %s" file))
+       (t
+        (user-error "Reading keyword matches failed (rg, exit code %s)"
                     status))))))
 
 (defun my-ai-context--source-buffer (root)
@@ -191,10 +242,10 @@
                          "\\.\\(?:pem\\|key\\)\\'" file)))
           my-ai-source-buffer)))))
 
-(defun my-ai-context--buffer-excerpt (buffer)
+(defun my-ai-context--buffer-excerpt (buffer &optional max-chars)
   "Return up to the configured character limit around point in BUFFER."
   (with-current-buffer buffer
-    (let* ((limit my-ai-context-max-file-chars)
+    (let* ((limit (or max-chars my-ai-context-max-file-chars))
            (candidate-start
             (max (point-min) (- (point) (/ limit 2))))
            (start
@@ -209,81 +260,128 @@
 
 (defun my-ai-add-project-context (&optional _state)
   "Add the source file and related files to the request."
-  (let ((root (and (boundp 'my-project-path) my-project-path)))
+  (let* ((root (and (boundp 'my-project-path) my-project-path))
+         (debug-request
+          (eq (and (boundp 'my-current-directive-key)
+                   my-current-directive-key)
+              'debug)))
     (when (and root (file-directory-p root))
       (let* ((prompt (buffer-substring-no-properties
                       (point-min) (point-max)))
-             (source-buffer (my-ai-context--source-buffer root))
-             (source-file
+             (prompt-length (length prompt)))
+        (when (and debug-request
+                   (> prompt-length (- my-ai-debug-request-max-chars 500)))
+          (user-error
+           "Debug prompt leaves too little room for automatic project context"))
+        (let* ((context-budget
+                (if debug-request
+                    (min my-ai-debug-context-max-chars
+                         (- my-ai-debug-request-max-chars prompt-length))
+                  nil))
+               (max-files
+                (if debug-request
+                    my-ai-debug-max-files
+                  my-ai-context-max-files))
+               (max-file-chars
+                (if debug-request
+                    my-ai-debug-file-max-chars
+                  my-ai-context-max-file-chars))
+               (source-buffer (my-ai-context--source-buffer root))
+               (source-file
+                (when source-buffer
+                  (buffer-local-value 'buffer-file-name source-buffer)))
+               (source-symbol
+                (when source-buffer
+                  (with-current-buffer source-buffer
+                    (my-ai-context--source-symbol))))
+               (symbol-files
+                (if source-symbol
+                    (my-ai-context--find-symbol-files source-symbol root)
+                  nil))
+               (keyword-words
+                (if debug-request
+                    (my-ai-context--keywords prompt)
+                  nil))
+               (keyword-files (my-ai-context--find-files prompt root)))
+          (unless (and (listp symbol-files)
+                       (cl-every #'stringp symbol-files)
+                       (listp keyword-files)
+                       (cl-every #'stringp keyword-files))
+            (user-error "Automatic context search returned an invalid result"))
+          (when source-file
+            (let ((is-source-file
+                   (lambda (relative-path)
+                     (equal (expand-file-name relative-path root)
+                            (expand-file-name source-file)))))
+              (setq symbol-files
+                    (cl-remove-if is-source-file symbol-files)
+                    keyword-files
+                    (cl-remove-if is-source-file keyword-files))))
+          (let* ((files
+                  (append
+                   symbol-files
+                   (cl-remove-if
+                    (lambda (relative-path)
+                      (member relative-path symbol-files))
+                    keyword-files)))
+                 (search-limit
+                  (max 0 (- max-files
+                            (if source-buffer 1 0))))
+                 (selected-files
+                  (cl-subseq files 0
+                             (min search-limit (length files))))
+                 (context-start (point-max)))
+            (when (or source-buffer selected-files)
+              (goto-char (point-max))
+              (insert "\n\n--- Automatic project context ---")
               (when source-buffer
-                (buffer-local-value 'buffer-file-name source-buffer)))
-             (source-symbol
-              (when source-buffer
-                (with-current-buffer source-buffer
-                  (my-ai-context--source-symbol))))
-             (symbol-files
-              (if source-symbol
-                  (my-ai-context--find-symbol-files source-symbol root)
-                nil))
-             (keyword-files (my-ai-context--find-files prompt root)))
-        (unless (and (listp symbol-files)
-                     (cl-every #'stringp symbol-files)
-                     (listp keyword-files)
-                     (cl-every #'stringp keyword-files))
-          (user-error "Automatic context search returned an invalid result"))
-        (when source-file
-          (let ((is-source-file
-                 (lambda (relative-path)
-                   (equal (expand-file-name relative-path root)
-                          (expand-file-name source-file)))))
-            (setq symbol-files
-                  (cl-remove-if is-source-file symbol-files)
-                  keyword-files
-                  (cl-remove-if is-source-file keyword-files))))
-        (let* ((files
-                (append
-                 symbol-files
-                 (cl-remove-if
-                  (lambda (relative-path)
-                    (member relative-path symbol-files))
-                  keyword-files)))
-               (search-limit
-                (max 0 (- my-ai-context-max-files
-                          (if source-buffer 1 0))))
-               (selected-files
-                (cl-subseq files 0
-                           (min search-limit (length files)))))
-          (when (or source-buffer selected-files)
-            (goto-char (point-max))
-            (insert "\n\n--- Automatic project context ---")
-            (when source-buffer
-              (insert
-               (format "\n\n--- Source file near point: %s ---\n"
-                       (file-relative-name source-file root)))
-              (insert (my-ai-context--buffer-excerpt source-buffer)))
-            (dolist (relative-path selected-files)
-              (let* ((full-path (expand-file-name relative-path root))
-                     (symbol-match (member relative-path symbol-files)))
-                (unless (file-readable-p full-path)
-                  (user-error "Unreadable context file: %s"
-                              relative-path))
                 (insert
-                 (format "\n\n--- %s%s ---\n"
-                         relative-path
-                         (if symbol-match
-                             (format " : references to %s" source-symbol)
-                           " : keyword match")))
-                (if symbol-match
-                    (insert
-                     (my-ai-context--read-symbol-matches
-                      full-path source-symbol))
-                  (let ((size (file-attribute-size
-                               (file-attributes full-path))))
-                    (insert-file-contents
-                     full-path nil 0 my-ai-context-max-file-chars)
-                    (when (> size my-ai-context-max-file-chars)
+                 (format "\n\n--- Source file near line %s: %s ---\n"
+                         (with-current-buffer source-buffer
+                           (line-number-at-pos))
+                         (file-relative-name source-file root)))
+                (insert
+                 (my-ai-context--buffer-excerpt
+                  source-buffer max-file-chars)))
+              (dolist (relative-path selected-files)
+                (let* ((full-path (expand-file-name relative-path root))
+                       (symbol-match (member relative-path symbol-files)))
+                  (unless (file-readable-p full-path)
+                    (user-error "Unreadable context file: %s"
+                                relative-path))
+                  (insert
+                   (format "\n\n--- %s%s ---\n"
+                           relative-path
+                           (if symbol-match
+                               (format " : references to %s" source-symbol)
+                             " : keyword match")))
+                  (if symbol-match
                       (insert
-                       "\n[Excerpt truncated to limit the context.]"))))))))))))
+                       (my-ai-context--read-symbol-matches
+                        full-path source-symbol max-file-chars))
+                    (if debug-request
+                        (insert
+                         (my-ai-context--read-keyword-matches
+                          full-path keyword-words max-file-chars))
+                      (let ((size (file-attribute-size
+                                   (file-attributes full-path))))
+                        (insert-file-contents
+                         full-path nil 0 max-file-chars)
+                        (when (> size max-file-chars)
+                          (insert
+                           "\n[Excerpt truncated to limit the context.]")))))))
+              (when debug-request
+                (let* ((context
+                        (buffer-substring-no-properties
+                         context-start (point-max)))
+                       (limited-context
+                        (my-ai-context--limit-text
+                         context context-budget
+                         "\n[Automatic context shortened to fit the character budget.]")))
+                  (unless (equal context limited-context)
+                    (delete-region context-start (point-max))
+                    (goto-char context-start)
+                    (insert limited-context)))))))))))
 
 (add-hook 'gptel-prompt-transform-functions
           #'my-ai-add-project-context

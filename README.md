@@ -180,11 +180,16 @@ The AI configuration entry point is `config-ia.el`; its modules are in `AI/`.
  | **Shortcut** | **Command**                 | **Description**                        |
  |--------------|-----------------------------|----------------------------------------|
  | `C-S-i`      | `my-ai-open-chat`           | Open the AI chat and retain the current project file as context. |
+ | `C-c b`      | `my-ai-debug`               | Build and send a debug request from the current project file. |
  | `C-c RET`    | `gptel-send`                | Send the message to the model.         |
  | `C-c m`      | `gptel-switch-model`        | Switch to the next configured model.   |
  | `C-c f`      | `gptel-add-file`            | Add a file to the conversation.        |
  | `C-c r`      | `gptel-context-remove-all`  | Remove files from the conversation.    |
  | `C-c d`      | `my-cycle-gptel-directives` | Switch between system directives.      |
+ | `C-c b`      | `my-ai-debug`               | enter the observed error or symptom. The request is sent
+automatically with the `debug` directive.   |
+
+For `my-ai-debug`, you must open the relevant project file and place point near the failing code.
 
 ---
 
