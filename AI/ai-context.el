@@ -21,12 +21,18 @@
 (defconst my-ai-debug-file-max-chars 1500
   "Maximum number of characters read from each file in a debug request.")
 
+(defvar-local my-ai-debug-context-added nil
+  "Non-nil after automatic context has been added to this debug chat.")
+
 (defconst my-ai-context-stop-words
   '("alors" "avec" "aussi" "dans" "depuis" "est-ce" "faire" "fait"
     "mais" "même" "pour" "pourquoi" "quand" "quelle" "quelles"
     "quels" "comment" "this" "that" "what" "when" "where" "which"
     "with" "from" "does" "have" "show" "tell" "explain" "please"
-    "about" "code" "file" "fichier" "fonction" "function")
+    "about" "code" "file" "fichier" "fonction" "function"
+    "error" "errors" "failed" "failure" "crash" "crashed" "core"
+    "dumped" "signal" "instruction" "double" "free" "corruption"
+    "exception" "runtime" "unexpected" "behavior" "behaviour")
   "Common words that are not useful for locating files.")
 
 (defun my-ai-context--limit-text (text limit marker)
@@ -258,7 +264,54 @@
            "\n[Excerpt truncated to limit the context.]"
          "")))))
 
-(defun my-ai-add-project-context (&optional _state)
+(defun my-ai-context--project-overview (root)
+  "Return a bounded inventory and build configuration summary for ROOT."
+  (let* ((entries
+          (cl-remove-if
+           (lambda (entry)
+             (or (string-prefix-p "." entry)
+                 (string-match-p
+                  "\\.\\(?:pem\\|key\\)\\'" entry)))
+           (directory-files root nil directory-files-no-dot-files-regexp)))
+         (entry-text
+          (mapconcat
+           (lambda (entry)
+             (if (file-directory-p (expand-file-name entry root))
+                 (concat entry "/")
+               entry))
+           (cl-subseq entries 0 (min 60 (length entries)))
+           "\n"))
+         (config-files
+          '("GNUmakefile" "makefile" "Makefile" "CMakeLists.txt"
+            "pyproject.toml" "pytest.ini" "setup.cfg" "requirements.txt"
+            "package.json" "tsconfig.json"))
+         (config-sections
+          (delq
+           nil
+           (mapcar
+            (lambda (name)
+              (let ((path (expand-file-name name root)))
+                (when (and (file-readable-p path)
+                           (file-in-directory-p
+                            path (file-name-as-directory root))
+                           (<= (file-attribute-size (file-attributes path))
+                               100000))
+                  (with-temp-buffer
+                    (insert-file-contents path)
+                    (format "\n--- %s ---\n%s"
+                            name
+                            (my-ai-context--limit-text
+                             (buffer-string) 700
+                             "\n[Build configuration excerpt truncated.]"))))))
+            config-files))))
+    (my-ai-context--limit-text
+     (format "\n\n--- Project overview ---\nTop-level project entries:\n%s%s"
+             entry-text
+             (mapconcat #'identity config-sections ""))
+     2500
+     "\n[Project overview shortened to preserve debug context.]")))
+
+(defun my-ai-add-project-context--build (&optional _state)
   "Add the source file and related files to the request."
   (let* ((root (and (boundp 'my-project-path) my-project-path))
          (debug-request
@@ -302,7 +355,9 @@
                 (if debug-request
                     (my-ai-context--keywords prompt)
                   nil))
-               (keyword-files (my-ai-context--find-files prompt root)))
+               (keyword-files
+                (unless debug-request
+                  (my-ai-context--find-files prompt root))))
           (unless (and (listp symbol-files)
                        (cl-every #'stringp symbol-files)
                        (listp keyword-files)
@@ -331,9 +386,11 @@
                   (cl-subseq files 0
                              (min search-limit (length files))))
                  (context-start (point-max)))
-            (when (or source-buffer selected-files)
+            (when (or debug-request source-buffer selected-files)
               (goto-char (point-max))
-              (insert "\n\n--- Automatic project context ---")
+              (insert (if debug-request
+                          "\n\n--- Automatic debug project context ---"
+                        "\n\n--- Automatic project context ---"))
               (when source-buffer
                 (insert
                  (format "\n\n--- Source file near line %s: %s ---\n"
@@ -343,6 +400,8 @@
                 (insert
                  (my-ai-context--buffer-excerpt
                   source-buffer max-file-chars)))
+              (when debug-request
+                (insert (my-ai-context--project-overview root)))
               (dolist (relative-path selected-files)
                 (let* ((full-path (expand-file-name relative-path root))
                        (symbol-match (member relative-path symbol-files)))
@@ -382,6 +441,43 @@
                     (delete-region context-start (point-max))
                     (goto-char context-start)
                     (insert limited-context)))))))))))
+
+(defun my-ai-add-project-context (&optional state)
+  "Add automatic context once per debug chat; preserve later investigation turns."
+  (let* ((debug-request
+          (eq (and (boundp 'my-current-directive-key)
+                   my-current-directive-key)
+              'debug))
+         (source-context-added
+          (and debug-request
+               (buffer-live-p my-ai-source-buffer)
+               (buffer-local-value 'my-ai-debug-context-added
+                                   my-ai-source-buffer)))
+         (context-already-present
+          (and debug-request
+               (save-excursion
+                 (goto-char (point-min))
+                 (search-forward "--- Automatic debug project context ---"
+                                 nil t))))
+         (prompt-too-long
+          (and debug-request
+               (> (buffer-size)
+                  (- my-ai-debug-request-max-chars 500)))))
+    (unless (or (not debug-request)
+                my-ai-debug-context-added
+                source-context-added
+                context-already-present
+                prompt-too-long)
+      (my-ai-add-project-context--build state)
+      (setq-local my-ai-debug-context-added t)
+      (when (buffer-live-p my-ai-source-buffer)
+        (with-current-buffer my-ai-source-buffer
+          (setq-local my-ai-debug-context-added t))))
+    (when (and prompt-too-long
+               (not (or my-ai-debug-context-added
+                        source-context-added
+                        context-already-present)))
+      (message "Automatic debug context skipped: existing prompt exceeds its character budget"))))
 
 (add-hook 'gptel-prompt-transform-functions
           #'my-ai-add-project-context

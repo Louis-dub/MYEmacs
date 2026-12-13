@@ -18,15 +18,31 @@
       (user-error "File is outside the project"))
     file))
 
+(defconst my-ai-project-tool-max-output-chars 2500
+  "Maximum number of characters returned by a project inspection tool.")
+
+(defun my-ai-project-tool--limit-output (text)
+  "Limit TEXT to the configured tool-output budget, retaining its beginning and end."
+  (let* ((marker "\n[Middle of output omitted to preserve debug context.]\n")
+         (retained (/ (- my-ai-project-tool-max-output-chars
+                         (length marker))
+                      2)))
+    (if (<= (length text) my-ai-project-tool-max-output-chars)
+        text
+      (concat (substring text 0 retained)
+              marker
+              (substring text (- (length text) retained))))))
+
 (defun my-tool-list-directory (path)
   "Return the files and subdirectories of project-relative PATH."
   (let ((full-path (my-project-full-path path)))
-    (mapconcat (lambda (file)
-                 (if (file-directory-p file)
-                     (concat (file-name-nondirectory file) "/")
-                   (file-name-nondirectory file)))
-               (directory-files full-path t directory-files-no-dot-files-regexp)
-               "\n")))
+    (my-ai-project-tool--limit-output
+     (mapconcat (lambda (file)
+                  (if (file-directory-p file)
+                      (concat (file-name-nondirectory file) "/")
+                    (file-name-nondirectory file)))
+                (directory-files full-path t directory-files-no-dot-files-regexp)
+                "\n"))))
 
 (gptel-make-tool
  :name "list_directory"
@@ -42,29 +58,82 @@
   (let ((full-path (my-project-full-path path)))
     (with-temp-buffer
       (insert-file-contents full-path)
-      (buffer-string))))
+      (my-ai-project-tool--limit-output (buffer-string)))))
 
 (gptel-make-tool
  :name "read_file"
  :function #'my-tool-read-file
- :description "Reads and returns the full text content of a file in the project. Use list_directory first to find file paths."
+ :description "Reads a project file, returning its beginning and end if it exceeds the output limit. Use search_project first to find exact line numbers, then use read_file_range for the relevant code. If content is truncated, search for narrower symbols instead of assuming omitted content."
  :args '((:name "path"
                 :type string
                 :description "Path of the file, relative to the project root, for example \"src/main.c\"."))
  :category "Project")
 
+(defun my-tool-read-file-range (path start-line end-line)
+  "Return numbered lines START-LINE through END-LINE from project file PATH."
+  (unless (and (integerp start-line)
+               (integerp end-line)
+               (> start-line 0)
+               (>= end-line start-line)
+               (<= (- end-line start-line) 119))
+    (user-error "Line range must be positive and no longer than 120 lines"))
+  (let ((full-path (my-project-full-path path)))
+    (unless (file-readable-p full-path)
+      (user-error "Project file is not readable: %s" path))
+    (with-temp-buffer
+      (insert-file-contents full-path)
+      (goto-char (point-min))
+      (unless (= (forward-line (1- start-line)) 0)
+        (user-error "Start line %d is outside %s" start-line path))
+      (let ((line-number start-line)
+            lines)
+        (while (and (<= line-number end-line) (not (eobp)))
+          (push (format "%d:%s"
+                        line-number
+                        (buffer-substring-no-properties
+                         (line-beginning-position)
+                         (line-end-position)))
+                lines)
+          (forward-line 1)
+          (setq line-number (1+ line-number)))
+        (my-ai-project-tool--limit-output
+         (format "%s:%d-%d\n%s"
+                 path start-line end-line
+                 (mapconcat #'identity (nreverse lines) "\n")))))))
+
+(gptel-make-tool
+ :name "read_file_range"
+ :function #'my-tool-read-file-range
+ :description "Reads a bounded, line-numbered range from a project file. Use search_project results to select a complete relevant function or caller range. For a root-cause claim, read and connect the caller, callee, and relevant state/data changes; an isolated function is not enough."
+ :args '((:name "path"
+                :type string
+                :description "Path relative to the project root.")
+         (:name "start_line"
+                :type integer
+                :description "First line to return, starting at 1.")
+         (:name "end_line"
+                :type integer
+                :description "Last line to return; the range may contain at most 120 lines."))
+ :category "Project")
+
 (defun my-tool-search-project (pattern)
   "Search the project for regular expression PATTERN."
   (let ((default-directory (my-require-project)))
-    (mapconcat #'identity
-               (process-lines-ignore-status
-                "rg" "--line-number" "--no-heading" "-e" pattern ".")
-               "\n")))
+    (my-ai-project-tool--limit-output
+     (mapconcat #'identity
+                (process-lines-ignore-status
+                 "rg" "--line-number" "--no-heading"
+                 "--max-count" "10"
+                 "--max-columns" "500"
+                 "--max-columns-preview"
+                 "--max-filesize" "1M"
+                 "-e" pattern ".")
+                "\n"))))
 
 (gptel-make-tool
  :name "search_project"
  :function #'my-tool-search-project
- :description "Searches the project for a regular expression and returns matching lines, one per line, formatted as file:line:text. Use short word stems that cover variants (for example \"rotat\" matches both \"rotate\" and \"rotation\", \"iso\" matches \"isometric\"). To find where a function is called, search its exact name. These lines are only excerpts: you MUST use read_file on the relevant files before answering anything about how the code works."
+ :description "Searches the project for a regular expression and returns matching lines formatted as file:line:text, bounded to preserve context. For cross-file debugging, search definitions and every relevant call site, then read the connected caller/callee/state-transition ranges and reconstruct one execution path before concluding. Use exact symbols first, then short word stems where useful (for example \"rotat\" matches \"rotate\" and \"rotation\")."
  :args '((:name "pattern"
                 :type string
                 :description "A regular expression to search for in file contents."))
@@ -84,10 +153,13 @@
   "Maximum time allowed for a project command.")
 
 (defconst my-ai-command-max-output-chars 20000
-  "Maximum command output returned to gptel.")
+  "Maximum command output retained while a project command is running.")
 
 (defvar my-ai-command-run-counter 0
   "Counter used to generate unique project command process names.")
+
+(defvar my-ai-command-preconfirmed-command nil
+  "Project command already confirmed by an enclosing Emacs workflow.")
 
 (defun my-tool-run-project-command (command)
   "Run a confirmed project COMMAND and return its output and exit status."
@@ -118,9 +190,10 @@
                 (user-error "Executable is not allowed: %s" program))
               (or (executable-find program)
                   (user-error "Executable not found: %s" program)))))
-      (unless (yes-or-no-p
-               (format "Run this command?\n\n%s\n\nDirectory: %s "
-                       command root))
+      (unless (or (equal command my-ai-command-preconfirmed-command)
+                  (yes-or-no-p
+                   (format "Run this command?\n\n%s\n\nDirectory: %s "
+                           command root)))
         (user-error "Project command cancelled"))
       (let ((output-buffer (generate-new-buffer " *my-ai-command-output*"))
             (output-truncated nil)
@@ -162,14 +235,15 @@
               (let ((output
                      (with-current-buffer output-buffer
                        (buffer-string))))
-                (format "Command: %s\nDirectory: %s\nExit code: %d\n%s%s"
-                        command
-                        root
-                        (process-exit-status process)
-                        (if (string-empty-p output) "[No output]" output)
-                        (if output-truncated
-                            "\n[Output truncated at the configured limit.]"
-                          ""))))
+                (my-ai-project-tool--limit-output
+                 (format "Command: %s\nDirectory: %s\nExit code: %d\n%s%s"
+                         command
+                         root
+                         (process-exit-status process)
+                         (if (string-empty-p output) "[No output]" output)
+                         (if output-truncated
+                             "\n[Output truncated at the configured limit.]"
+                           "")))))
           (when (and process (process-live-p process))
             (delete-process process))
           (when (buffer-live-p output-buffer)
@@ -183,9 +257,6 @@
                 :type string
                 :description "A single project test, build, or lint command, for example \"make test\" or \"npm run lint\"."))
  :category "Project")
-
-(defconst my-ai-git-max-diff-chars 12000
-  "Maximum number of diff characters returned to the model.")
 
 (defun my-tool-git-info (operation)
   "Return read-only Git information for the open project."
@@ -225,15 +296,11 @@
             (let ((result
                    (with-current-buffer output-buffer
                      (buffer-string))))
-              (if (and (equal operation "diff")
-                       (> (length result) my-ai-git-max-diff-chars))
-                  (concat
-                   (substring result 0 my-ai-git-max-diff-chars)
-                   "\n[Diff truncated to limit the context.]")
-                (if (and (equal operation "diff")
-                         (equal result ""))
-                    "No changes relative to HEAD."
-                  result)))))
+              (my-ai-project-tool--limit-output
+               (if (and (equal operation "diff")
+                        (equal result ""))
+                   "No changes relative to HEAD."
+                 result)))))
       (when (buffer-live-p output-buffer)
         (kill-buffer output-buffer)))))
 
@@ -249,6 +316,7 @@
 (setq gptel-tools
       (list (gptel-get-tool "list_directory")
             (gptel-get-tool "read_file")
+            (gptel-get-tool "read_file_range")
             (gptel-get-tool "search_project")
             (gptel-get-tool "git_project_info")
             (gptel-get-tool "run_project_command")))
