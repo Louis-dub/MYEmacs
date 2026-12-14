@@ -165,28 +165,33 @@ These shortcuts are enabled by `cua-mode` for a familiar editing experience.
 ---
 
 ### LSP (Eglot) and Autocompletion (Company)
- | **Shortcut**       | **Command**                     | **Context**                        |
- |--------------------|---------------------------------|------------------------------------|
- | `TAB`              | `company-complete-selection`   | Complete the selection in Company.  |
- | `<up>`             | `company-select-previous`      | Select the previous item in Company.|
- | `<down>`           | `company-select-next`          | Select the next item in Company.    |
- | `RET`              | Disabled in Company.           | Prevents automatic validation.      |
+ | **Shortcut**       | **Command**                     | **Context**                         |
+ |--------------------|---------------------------------|-------------------------------------|
+ | `TAB`              | `company-complete-selection`    | Complete the selection in Company.  |
+ | `<up>`             | `company-select-previous`       | Select the previous item in Company.|
+ | `<down>`           | `company-select-next`           | Select the next item in Company.    |
+ | `RET`              | Disabled in Company.            | Prevents automatic validation.      |
 
 ---
 
 ### Artificial Intelligence
 The AI configuration entry point is `config-ia.el`; its modules are in `AI/`.
 
- | **Shortcut** | **Command**                 | **Description**                        |
- |--------------|-----------------------------|----------------------------------------|
+ | **Shortcut** | **Command**                 | **Description**                                                  |
+ |--------------|-----------------------------|------------------------------------------------------------------|
  | `C-S-i`      | `my-ai-open-chat`           | Open the AI chat and retain the current project file as context. |
- | `C-c b`      | `my-ai-debug`              | Start a project-wide investigation in the current debug chat. |
- | `C-c RET`    | `gptel-send`                | Send the message to the model.         |
- | `C-c m`      | `gptel-switch-model`        | Switch to the next configured model.   |
- | `C-c f`      | `gptel-add-file`            | Add a file to the conversation.        |
- | `C-c r`      | `gptel-context-remove-all`  | Remove files from the conversation.    |
- | `C-c d`      | `my-cycle-gptel-directives` | Switch between system directives.      |
+ | `C-c b`      | `my-ai-debug`               | Start a project-wide investigation in the current debug chat.    |
+ | `C-c RET`    | `gptel-send`                | Send the message to the model.                                   |
+ | `C-c m`      | `gptel-switch-model`        | Switch to the next configured model.                             |
+ | `C-c f`      | `gptel-add-file`            | Add a file to the conversation.                                  |
+ | `C-c r`      | `gptel-context-remove-all`  | Remove files from the conversation.                              |
+ | `C-c d`      | `my-cycle-gptel-directives` | Switch between system directives.                                |
 
+The default and debug directives can inspect project files and, when asked to
+implement a change, edit or create files. Each write is restricted to the open
+project and requires confirmation in Emacs; exact-text edits must match one
+unique block, and file creation never overwrites an existing file. The tutor
+directive is read-only and does not receive file-writing tools.
 
 ---
 
