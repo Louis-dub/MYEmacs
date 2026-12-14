@@ -313,6 +313,32 @@
                 :description "Git information to retrieve: branch, status, diff, log, or commit."))
  :category "Git")
 
+(defun my-ai-add-new-functionality (function-name function-code file-path)
+  "Adds a new function to the specified file."
+  (unless (file-exists-p file-path)
+    (error "File does not exist: %s" file-path))
+  (with-temp-buffer
+    (insert-file-contents file-path)
+    (goto-char (point-max))
+    (insert "\n\n;;; Function: " function-name "\n" function-code "\n")
+    (write-region (point-min) (point-max) file-path)))
+
+(defun my-ai-update-documentation (file-path documentation)
+  "Updates the documentation in the specified file."
+  (unless (file-exists-p file-path)
+    (error "File does not exist: %s" file-path))
+  (with-temp-buffer
+    (insert-file-contents file-path)
+    (goto-char (point-min))
+    (insert documentation "\n\n")
+    (write-region (point-min) (point-max) file-path)))
+
+(defun my-ai-create-new-file (file-path content)
+  "Creates a new file with the specified content."
+  (unless (file-exists-p file-path)
+    (with-temp-file file-path
+      (insert content))))
+
 (setq gptel-tools
       (list (gptel-get-tool "list_directory")
             (gptel-get-tool "read_file")
