@@ -313,37 +313,186 @@
                 :description "Git information to retrieve: branch, status, diff, log, or commit."))
  :category "Git")
 
-(defun my-ai-add-new-functionality (function-name function-code file-path)
-  "Adds a new function to the specified file."
-  (unless (file-exists-p file-path)
-    (error "File does not exist: %s" file-path))
-  (with-temp-buffer
-    (insert-file-contents file-path)
-    (goto-char (point-max))
-    (insert "\n\n;;; Function: " function-name "\n" function-code "\n")
-    (write-region (point-min) (point-max) file-path)))
+(defun my-ai-project--writable-file-path (path &optional must-exist)
+  "Validate project-relative PATH and return its absolute path.
+When MUST-EXIST is non-nil, PATH must name a writable regular file.
+Otherwise, PATH must not already exist and its parent directory must exist."
+  (unless (and (stringp path)
+               (not (string-empty-p path))
+               (not (file-name-absolute-p path)))
+    (user-error "File path must be a non-empty project-relative path"))
+  (let* ((project (my-require-project))
+         (_ (when (file-remote-p project)
+              (user-error "Project file editing is not supported remotely")))
+         (root (file-name-as-directory (file-truename project)))
+         (file (expand-file-name path root))
+         (parent (file-name-directory file)))
+    (unless (file-directory-p parent)
+      (user-error "Parent directory does not exist: %s" parent))
+    (let ((real-parent (file-name-as-directory (file-truename parent))))
+      (unless (string-prefix-p root real-parent)
+        (user-error "File is outside the project")))
+    (when (file-symlink-p file)
+      (user-error "Editing symbolic links is not supported: %s" path))
+    (if must-exist
+        (unless (and (file-regular-p file)
+                     (file-writable-p file))
+          (user-error "Project file is not a writable regular file: %s" path))
+      (when (file-exists-p file)
+        (user-error "File already exists: %s" path))
+      (unless (file-writable-p parent)
+        (user-error "Parent directory is not writable: %s" parent)))
+    file))
 
-(defun my-ai-update-documentation (file-path documentation)
-  "Updates the documentation in the specified file."
-  (unless (file-exists-p file-path)
-    (error "File does not exist: %s" file-path))
-  (with-temp-buffer
-    (insert-file-contents file-path)
-    (goto-char (point-min))
-    (insert documentation "\n\n")
-    (write-region (point-min) (point-max) file-path)))
+(defun my-ai-project--confirm-write (operation path)
+  "Ask the user to confirm OPERATION on project-relative PATH."
+  (unless (yes-or-no-p
+           (format "Allow AI to %s?\n\nFile: %s\n\nProject: %s "
+                   operation path (my-require-project)))
+    (user-error "Project file modification cancelled")))
 
-(defun my-ai-create-new-file (file-path content)
-  "Creates a new file with the specified content."
-  (unless (file-exists-p file-path)
-    (with-temp-file file-path
-      (insert content))))
+(defun my-ai-project--write-buffer (file &optional must-be-new)
+  "Write the current buffer contents to FILE.
+When MUST-BE-NEW is non-nil, refuse to overwrite an existing file."
+  (write-region (point-min) (point-max) file nil 'silent nil must-be-new))
+
+(defun my-tool-append-function (function-name function-code file-path)
+  "Append FUNCTION-CODE, named FUNCTION-NAME, to project file FILE-PATH."
+  (unless (and (stringp function-name)
+               (not (string-empty-p function-name))
+               (not (string-match-p "[\n\r]" function-name))
+               (stringp function-code)
+               (not (string-empty-p function-code)))
+    (user-error "Function name and code must be non-empty; name must be one line"))
+  (let ((file (my-ai-project--writable-file-path file-path t)))
+    (my-ai-project--confirm-write "append a function to the project file" file-path)
+    (with-temp-buffer
+      (insert-file-contents file)
+      (goto-char (point-max))
+      (unless (= (point) (point-min))
+        (unless (bolp)
+          (insert "\n"))
+        (insert "\n"))
+      (insert function-code)
+      (unless (bolp)
+        (insert "\n"))
+      (my-ai-project--write-buffer file))
+    (format "Appended function %s to %s" function-name file-path)))
+
+(gptel-make-tool
+ :name "append_function_to_file"
+ :function #'my-tool-append-function
+ :description "Appends a named function to an existing project file. Inspect the file first; use this only when appending at the end is appropriate. The user must confirm the write in Emacs."
+ :args '((:name "function_name"
+                :type string
+                :description "A one-line name or label for the function.")
+         (:name "function_code"
+                :type string
+                :description "The complete function definition to append.")
+         (:name "file_path"
+                :type string
+                :description "Existing project-relative file path."))
+ :category "Project")
+
+(defun my-tool-add-documentation (file-path documentation)
+  "Insert DOCUMENTATION at the beginning of project file FILE-PATH."
+  (unless (and (stringp documentation)
+               (not (string-empty-p documentation)))
+    (user-error "Documentation must not be empty"))
+  (let ((file (my-ai-project--writable-file-path file-path t)))
+    (my-ai-project--confirm-write "insert documentation at the beginning of the project file"
+                                  file-path)
+    (with-temp-buffer
+      (insert-file-contents file)
+      (goto-char (point-min))
+      (insert documentation "\n\n")
+      (my-ai-project--write-buffer file))
+    (format "Inserted documentation at the beginning of %s" file-path)))
+
+(gptel-make-tool
+ :name "add_documentation_to_file"
+ :function #'my-tool-add-documentation
+ :description "Inserts documentation at the beginning of an existing project file. Inspect the file first and use this only when a file-level preamble is appropriate. The user must confirm the write in Emacs."
+ :args '((:name "file_path"
+                :type string
+                :description "Existing project-relative file path.")
+         (:name "documentation"
+                :type string
+                :description "Documentation text to insert at the start of the file."))
+ :category "Project")
+
+(defun my-tool-replace-file-text (file-path old-text new-text)
+  "Replace the unique occurrence of OLD-TEXT with NEW-TEXT in FILE-PATH."
+  (unless (and (stringp old-text)
+               (not (string-empty-p old-text))
+               (stringp new-text))
+    (user-error "Old text must be non-empty and new text must be a string"))
+  (let ((file (my-ai-project--writable-file-path file-path t))
+        matches match-start)
+    (my-ai-project--confirm-write "replace text in the project file" file-path)
+    (with-temp-buffer
+      (insert-file-contents file)
+      (goto-char (point-min))
+      (while (search-forward old-text nil t)
+        (setq matches (1+ (or matches 0))
+              match-start (match-beginning 0))
+        (goto-char (1+ match-start)))
+      (unless (eq matches 1)
+        (user-error "Expected exactly one occurrence of old text in %s; found %s"
+                    file-path (or matches 0)))
+      (goto-char match-start)
+      (delete-region match-start (+ match-start (length old-text)))
+      (insert new-text)
+      (my-ai-project--write-buffer file))
+    (format "Replaced the unique matching text in %s" file-path)))
+
+(gptel-make-tool
+ :name "replace_file_text"
+ :function #'my-tool-replace-file-text
+ :description "Replaces one exact, unique text block in an existing project file. Read the file first and include enough surrounding text to identify the intended block. The operation fails unless the old text occurs exactly once; the user must confirm the write in Emacs."
+ :args '((:name "file_path"
+                :type string
+                :description "Existing project-relative file path.")
+         (:name "old_text"
+                :type string
+                :description "Exact existing text to replace; it must occur exactly once.")
+         (:name "new_text"
+                :type string
+                :description "Replacement text. An empty string deletes the matched text."))
+ :category "Project")
+
+(defun my-tool-create-file (file-path content)
+  "Create project-relative file FILE-PATH with CONTENT."
+  (unless (stringp content)
+    (user-error "File content must be a string"))
+  (let ((file (my-ai-project--writable-file-path file-path)))
+    (my-ai-project--confirm-write "create a project file" file-path)
+    (with-temp-buffer
+      (insert content)
+      (my-ai-project--write-buffer file 'excl))
+    (format "Created project file %s" file-path)))
+
+(gptel-make-tool
+ :name "create_project_file"
+ :function #'my-tool-create-file
+ :description "Creates a new file inside the open project. It refuses to overwrite an existing file and requires the parent directory to exist. The user must confirm the write in Emacs."
+ :args '((:name "file_path"
+                :type string
+                :description "New project-relative file path.")
+         (:name "content"
+                :type string
+                :description "Complete contents for the new file."))
+ :category "Project")
 
 (setq gptel-tools
       (list (gptel-get-tool "list_directory")
             (gptel-get-tool "read_file")
             (gptel-get-tool "read_file_range")
             (gptel-get-tool "search_project")
+            (gptel-get-tool "replace_file_text")
+            (gptel-get-tool "append_function_to_file")
+            (gptel-get-tool "add_documentation_to_file")
+            (gptel-get-tool "create_project_file")
             (gptel-get-tool "git_project_info")
             (gptel-get-tool "run_project_command")))
 

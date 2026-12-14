@@ -205,6 +205,10 @@
                         "read_file"
                         "read_file_range"
                         "search_project"
+                        "replace_file_text"
+                        "append_function_to_file"
+                        "add_documentation_to_file"
+                        "create_project_file"
                         "git_project_info"
                         "run_project_command"))))
         (unless (and debug-tools (not (memq nil debug-tools)))
@@ -223,6 +227,10 @@
                                     "read_file"
                                     "read_file_range"
                                     "search_project"
+                                    "replace_file_text"
+                                    "append_function_to_file"
+                                    "add_documentation_to_file"
+                                    "create_project_file"
                                     "git_project_info"
                                     "run_project_command")))
               (setq-local gptel--system-message
